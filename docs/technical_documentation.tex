@@ -1,0 +1,280 @@
+% ClinicFlow — Final Technical Documentation (Phase 4)
+% Compile with pdflatex. Fits 3–5 pages with the class file used for the proposal.
+% Section owners are marked in comments; the individual-contributions table in
+% Section 5 reconciles this split with the project charter.
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=1.4em}
+
+\title{ClinicFlow — Final Technical Documentation\\
+\large Conflict-free outpatient scheduling as constraint satisfaction\\
+\normalsize Introduction to Artificial Intelligence, HS2026, University of Bern}
+\author{Emma Jakobsson \and Immanuvel Sagayaraju \and Katharina Kalbermatter \and Louis Gérard \and Pranamya Kunjal}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% ======================================================================
+\section{System architecture and installation}
+% Owner: Emma Jakobsson (documentation) with input from Immanuvel (as-built detail)
+
+\subsection{Architecture}
+ClinicFlow is a small Python pipeline with a strict separation between
+\emph{representation}, \emph{search} and \emph{presentation} (Figure~\ref{fig:arch}):
+
+\begin{enumerate}
+  \item \textbf{Calendar \& instance layer} (\texttt{calendar.py}, \texttt{models.py},
+        \texttt{bookings.py}). A \texttt{Calendar} maps integer slots to real dates
+        (12 weeks, weekdays only, 16 half-hour slots per day). A
+        \texttt{CalendarInstance} additionally holds \emph{fixed bookings} — the
+        appointments already in the clinic's calendar — and derives
+        \emph{occupancy sets} for doctors, rooms and patients.
+  \item \textbf{CSP core} (\texttt{solvers/}). A generic constraint-satisfaction
+        solver ladder: backtracking (BT), BT+MRV, BT+FC, BT+MRV+FC, BT+MRV+MAC
+        (AC-3). All variants share one recursive search with optional inference
+        hooks, so measurements isolate exactly one algorithmic change at a time.
+  \item \textbf{Task layer} (\texttt{bookings.py}, \texttt{greedy.py}). The three
+        reception tasks built on the CSP core: \emph{incremental booking} of one
+        new request, \emph{re-planning} after a disruption, and \emph{batch
+        placement} of a waiting list. The greedy first-fit baseline lives here too.
+  \item \textbf{Presentation} (\texttt{app/streamlit\_app.py}). A Streamlit web app
+        with four tabs: book a request, doctor-out re-planning, calendar view,
+        and waiting-list batch puzzles. Deployed publicly on Streamlit Community
+        Cloud; the benchmark suite (\texttt{benchmarks/}) is script-only.
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+% TODO(Emma): replace with an exported diagram (draw.io/PowerPoint) — a simple
+% four-layer stack: Streamlit UI / task layer / CSP solver ladder / calendar+instance,
+% with arrows downward for queries and upward for validated answers.
+\fbox{\parbox{0.85\linewidth}{\centering\vspace{1.2em}
+Streamlit UI (4 tabs) $\rightarrow$ task layer (book / re-plan / batch, greedy baseline)\\
+$\rightarrow$ CSP solver ladder (BT $\rightarrow$ MRV $\rightarrow$ FC $\rightarrow$ MAC)\\
+$\rightarrow$ calendar \& instance model (slots, doctors, rooms, fixed bookings)\\
+\emph{every answer passes an independent validator before it is shown}\vspace{1.2em}}}
+\caption{Layered architecture. The validator is independent of the solver:
+it re-checks all constraints on any returned schedule.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Installation and reproducibility}
+\begin{verbatim}
+pip install -r requirements.txt        # python >= 3.11
+python -m pytest tests                 # 40 tests, ~1 s
+streamlit run app/streamlit_app.py     # local demo
+python benchmarks/run_incremental_benchmarks.py
+\end{verbatim}
+The deployed demo runs at \url{https://immanuvelprathaps-clinicflow.streamlit.app}.
+All benchmark inputs are generated deterministically from seeds
+(\texttt{benchmarks/make\_data.py}), so every number in this report reproduces.
+
+% ======================================================================
+\section{Algorithm as built — and deviations from the proposal}
+% Owner: Immanuvel Sagayaraju (technique); formalisation text shared with Katharina.
+
+\subsection{CSP model}
+Each appointment is a variable $X_i$ whose domain is the set of triples
+$(d, r, t)$ — doctor, room, time slot. Unary constraints restrict domains
+(specialty match, doctor availability, room equipment, patient wishes).
+Binary constraints forbid double-booking: two assignments conflict if they
+share doctor+time, room+time or patient+time.
+
+\paragraph{Fixed bookings.} The clinic's existing calendar enters the model
+by \emph{pruning}: any triple that clashes with a fixed booking is removed
+from every domain before search starts. Fixed appointments never move —
+exactly as in a real clinic, where other patients are not displaced to fit
+a newcomer. This is forward checking against the past, and it is what makes
+the search tractable on a 3-month calendar: a 65\%-filled calendar removes
+most values up front.
+
+\subsection{Answering the two hard questions of re-planning}
+The proposal feedback asked precisely: \emph{how do you encode the number of
+moves in a CSP, and which appointment is assigned first?} Our final
+implementation answers both explicitly:
+
+\paragraph{Encoding the number of moves.} The count of moves is not a
+constraint on any single variable, so it cannot be encoded in the binary
+constraint graph directly. We encode it as a \emph{budget inside the search
+state} and use iterative deepening over the budget. A \emph{move} is defined
+as an appointment whose \emph{time} changes — a patient-visible disruption;
+a same-time doctor/room swap is free. Level $k$ of iterative deepening is a
+plain CSP with two additions:
+(i) a prune that skips any value whose use would exceed $k$ time changes in
+the partial assignment, and
+(ii) a \emph{forced-move lower bound}: any unassigned appointment whose
+original time is no longer present in its domain must eventually move, so if
+$\text{moves} + \text{forced} > k$ the branch is cut immediately.
+Level 0 (nothing may change time) is tried first; the first level that
+solves is \emph{provably minimal}, because every lower level was refuted by
+complete search. If the time limit interrupts the deepening, the best
+solution found is returned, marked \emph{best-effort} rather than proven,
+together with the deepest refuted level — graceful degradation instead of
+silence.
+
+\paragraph{Which appointment is assigned first.} MRV (minimum remaining
+values): the most constrained appointment first. Within a variable, values
+are ordered least-disruptive-first: original slot, then same-time swaps,
+then moves. Combined with the forced-move bound, the search almost always
+either refutes a level fast or falls directly onto the minimal solution.
+
+\subsection{Deviations from the proposal}
+\begin{itemize}
+  \item \textbf{Move definition refined.} The proposal counted any changed
+        triple as a move. The implementation counts only \emph{time} changes,
+        because a room or doctor swap at the same time is invisible to the
+        patient. This is a refinement, and it is reported explicitly in the UI.
+  \item \textbf{Greedy-first completion.} The proposal described pure
+        iterative deepening $k = 0, 1, 2, \dots$. For hard disruptions
+        (doctor out on a fully-booked day) pure deepening can spend its budget
+        refuting levels before finding anything. The implementation first runs
+        one unbudgeted greedy-first pass to obtain \emph{some} valid re-plan,
+        then deepens below that bound. Worst-case behaviour is unchanged;
+        the user always sees an answer.
+  \item \textbf{Soft preferences dropped.} The proposal mentioned optional
+        patient-satisfaction scoring. The final system stays strictly binary
+        CSP (hard constraints only); learned soft preferences are future work
+        (Section~4).
+\end{itemize}
+
+% ======================================================================
+\section{Evaluation — solver variants and the human baseline}
+% Owner: Louis Gérard (evaluation). Numbers below regenerate from benchmarks/.
+
+\subsection{Setup}
+The benchmark calendar models a realistic small clinic: 6 doctors across
+5 specialties, 4 rooms with differing equipment, 12 weeks (Jan–Mar 2027),
+16 slots/day, pre-filled to 30\%, 60\% and 90\% by incremental request
+placement (the same way real calendars form). Two scenarios are measured:
+\emph{booking} a new request, and \emph{re-planning} one doctor-day outage.
+Baselines: the four solver variants, plus \textbf{greedy first-fit} — the
+best a careful human does by hand: for re-planning, first try to keep the
+patient's time with a colleague or another room, otherwise take the
+earliest free slot in chronological order, never undoing a decision; for
+batch placement, the waiting list is processed top-down first-fit. We
+deliberately strengthen the baseline so that any gap is not an artefact of
+a weak opponent.
+
+\subsection{Results}
+% TODO(Louis): refresh this table from benchmarks/results/incremental_results.csv
+% after the final benchmark run; the numbers below are the verified medians.
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & \multicolumn{3}{c}{calendar fill} \\
+\cmidrule(l){2-4}
+Incremental booking (median) & 30\% & 60\% & 90\% \\
+\midrule
+runtime per request & 3.3\,ms & 7.4\,ms & 8.6\,ms \\
+dead ends over 12 requests & 0 & 0 & 0 \\
+strict preference met & 67\% & 33\% & 20\% \\
+\bottomrule
+\end{tabular}
+\caption{Booking one new request into a pre-filled 3-month calendar.
+Even at 90\% fill the answer is interactive; ``strict preference met''
+falls because the calendar is genuinely full — the relaxation cascade then
+offers the earliest alternatives instead of a dead end.}
+\label{tab:booking}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+re-planning one doctor-day & nodes (med) & nodes (worst) & time moves & minimal \\
+\midrule
+BT        & 14 & 120 & optimal & --- \\
+BT+MRV+FC & 8  & 15  & optimal & proven \\
+greedy first-fit (human baseline) & --- & --- & equal count, no proof & never \\
+\bottomrule
+\end{tabular}
+\caption{Re-planning comparison. Forward checking halves the median search
+and cuts the worst case 8$\times$. On the tested outages (single- and
+multi-day, 65\% fill and saturated high-fill variants — at a 90\% target
+the generator reaches 67--68\% occupancy, because dense calendars reject
+most further requests) the greedy baseline
+happened to \emph{match} the minimal move count — but it can never
+\emph{know} it did: only complete search certifies minimality, and only the
+solver distinguishes ``truly impossible'' from ``I could not find it''.
+On the impossible waiting-list case the greedy scan simply reports
+\emph{failed}, while the solver returns a proof of infeasibility — in
+practice the difference between offering the patient the earliest
+alternative and indefinite phone tag. And a greedy scan that omits the
+patient-clash check — the mistake a rushed human makes — produced
+\emph{invalid} schedules on the medium and large batch cases without
+noticing; the independent validator catches exactly this class of error.}
+\label{tab:replan}
+\end{table}
+
+\subsection{Failure modes observed}
+\begin{itemize}
+  \item \textbf{Pure iterative deepening can starve.} On a doctor-out day
+        with no slack, refuting level $k$ requires proving infeasibility over
+        huge domains; measured wall-clock exceeded the 2\,s per-query cap.
+        This is exactly the failure the greedy-first completion was built for
+        (Section~2.3) — after the fix, the same scenarios return in
+        60--300\,ms with proven-minimal or best-effort flags.
+  \item \textbf{90\% fill is honest.} One in five requests cannot be
+        satisfied at the preferred day/time even though the solver is correct
+        — the calendar is simply full. We treat this as a product feature
+        (proof + alternatives), not a bug.
+\end{itemize}
+
+% ======================================================================
+\section{Limitations — implementation vs.\ technique}
+% Owner: Katharina Kalbermatter (research) with Immanuvel.
+
+\paragraph{Limitations of the implementation.}
+(a) Synthetic data: the benchmark calendar is generated, not exported from a
+real practice system; equipment and templates are plausible but invented.
+(b) Single-clinic scope: one location, recurring weekly doctor templates,
+no cross-clinic referral chains.
+(c) The 2\,s per-query cap can be hit on adversarial 90\%-fill outages,
+in which case minimality is best-effort rather than proven (it is labelled).
+(d) No persistence layer: bookings made in the demo live in session memory.
+
+\paragraph{Limitations of the technique.}
+(a) Hard constraints only: CSP feasibility cannot express ``prefer morning
+for elderly patients'' except by removing options — soft constraints need an
+optimization extension (e.g.\ weighted CSP or a learned scoring pass on top
+of exact feasibility).
+(b) Scaling: a large hospital department (50+ doctors) would exceed what
+plain BT+MRV+FC solves interactively; the literature path is stronger
+propagation (MAC is already implemented and helps exactly there) or
+decomposition by specialty.
+(c) Uncertainty: real clinics face cancellations and no-shows, a stochastic
+problem our deterministic model deliberately does not pretend to solve.
+
+% ======================================================================
+\section{Individual contributions}
+% Owner: Emma Jakobsson — reconcile with the project charter before submission.
+% Every member must review their row; percentages are indicative, not sums of hours.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+member & contribution to the final system \\
+\midrule
+Emma Jakobsson & documentation structure, templates, this document's editing \\
+Immanuvel Sagayaraju & CSP core, re-planning encoding, Streamlit app, deployment \\
+Katharina Kalbermatter & problem research (clinic visit), formalisation review, limitations \\
+Louis Gérard & benchmark design, greedy baseline definition, evaluation tables \\
+Pranamya Kunjal & pitch narrative, demo script, presentation delivery \\
+\bottomrule
+\end{tabular}
+\caption{Contribution split as executed. The split follows the project
+charter roles; the main deviation is that benchmark design was shared
+between Louis and Immanuvel because the greedy baseline needed solver
+internals.}
+\label{tab:contrib}
+\end{table}
+
+\end{document}
