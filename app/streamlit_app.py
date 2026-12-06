@@ -290,6 +290,9 @@ with tab_cal:
 with tab_batch:
     with st.sidebar:
         st.header("1. Instance")
+        st.markdown(
+            "[⭐ Source code on GitHub](https://github.com/immanuvelprathap/ClinicFlow)"
+        )
         source = st.radio("Source", ["Built-in case", "Upload JSON", "Random"])
         if source == "Built-in case":
             # Batch (single-day) cases only: files with "bookings" are multi-day
